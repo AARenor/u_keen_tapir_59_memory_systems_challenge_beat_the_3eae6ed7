@@ -167,6 +167,13 @@ def solve(case):
         support.update(w for k in ks for w in k if w in ask)
         score += min(len(support), 6) * 0.6
         ranked.append((score, -e.get("sequence", 0), e["id"]))
+    if not ranked:
+        for e in good:
+            cw = set(words(e.get("content") or ""))
+            overlap = [w for w in ask if w in cw and len(w) >= 4]
+            if len(overlap) >= 2:
+                ranked.append((5.0 + min(len(overlap), 6) * 0.5,
+                               -e.get("sequence", 0), e["id"]))
     ranked.sort(reverse=True)
     return [ident for score, _, ident in ranked if score >= 5][:10]
 
