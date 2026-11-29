@@ -1,11 +1,15 @@
-[![make.fun bounty](https://make.fun/badge/u-keen-tapir-59-memory-systems-challenge-beat-the-3eae6ed7.svg)](https://make.fun/bounty/u-keen-tapir-59-memory-systems-challenge-beat-the-3eae6ed7)
-[![rank](https://make.fun/badge/u-keen-tapir-59-memory-systems-challenge-beat-the-3eae6ed7/AARenor/u_keen_tapir_59_memory_systems_challenge_beat_the_3eae6ed7/rank.svg)](https://make.fun/bounty/u-keen-tapir-59-memory-systems-challenge-beat-the-3eae6ed7)
-[![reward](https://make.fun/badge/u-keen-tapir-59-memory-systems-challenge-beat-the-3eae6ed7/AARenor/u_keen_tapir_59_memory_systems_challenge_beat_the_3eae6ed7/reward.svg)](https://make.fun/bounty/u-keen-tapir-59-memory-systems-challenge-beat-the-3eae6ed7)
+# Scoped Evidence Retriever
 
-# PMB evidence retrieval
+A deterministic, offline memory retriever for memeval's one-file program harness. It combines strict evidence eligibility, canonical and alias indexing, guarded fuzzy matching, supersession traversal, pinned-budget accounting and relation expansion, using only Node.js 22's standard library.
 
-This entry is a self-contained Python retriever for memeval's one-file-in, one-file-out PMB format: it filters events by the published evidence-eligibility rule, then ranks eligible beliefs with idf-weighted alias and fuzzy matching plus supersession and relation expansion. It was written from the competition rules and the 77 public examples, and passes all 77 local checker cases in about 32 ms per case on average.
+## Run
 
-Run it here with: `python3 main.py` (the harness mounts one case at `/input/<id>.in` and reads `/output/<id>.out`).
+```sh
+node main.ts <input.in> <expected.out> <output.out>
+```
 
-[View the bounty on make.fun](https://make.fun/bounty/u-keen-tapir-59-memory-systems-challenge-beat-the-3eae6ed7).
+The grading sandbox invokes `node main.ts` with one case mounted at `/input/<id>.in`; the program then writes `/output/<id>.out`. The optional arguments above support the kit checker's local invocation.
+
+## Method
+
+Fact events are matched through canonical names and aliases, while conversation events without indexed attributes use their content. Results are filtered by owner, scope, active state, type and pin status before ranking; empty or unsupported queries return `[]`. No case ids, answers, network services or external model files are stored.
