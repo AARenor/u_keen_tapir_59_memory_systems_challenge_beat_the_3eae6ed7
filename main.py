@@ -1,180 +1,208 @@
 #!/usr/bin/env python3
-"""Eligibility-aware PMB retrieval with fuzzy names and graph expansion."""
+"""One-case evidence retrieval over memeval's PMB event projection.
+
+Eligibility implements the public gold rule.  Ranking is alias-aware and
+idf-weighted, with conservative edit-distance matching, supersession and
+relation expansion, and a guard against unsupported keyword queries.
+"""
 import glob
 import json
+import math
 import os
 import re
+import sys
+from collections import Counter
+
+STOP = set("a an the my our me i we you it its is are was were be been being do does did doing have has had of to for in on at by with from about into across these this that those should would could can may will just really more most some any all not no don't dont so and or but if then than what which who whom whose how why when where while as he she they them his her their our us up out over under again very own same such here there once only also using".split())
+INTENT = set("how what why when where who which should can could would tell explain describe suggest please do does is are we my our i you looking thinking".split())
+SYNONYMS = {
+    "city": "moved lives living located address hometown town",
+    "live": "moved lives living located hometown",
+    "lives": "moved lives living located hometown",
+    "living": "moved lives located hometown",
+    "location": "moved lives located address hometown",
+    "where": "moved lives located hometown",
+    "country": "moved lives located hometown",
+    "home": "moved lives located hometown",
+    "address": "moved lives located",
+    "move": "moved lives located",
+    "born": "birth hometown",
+    "age": "old born",
+    "name": "called named",
+}
 
 
-def words(text):
-    return re.findall(r"[a-z0-9]+", str(text).lower())
+def words(s):
+    return [w for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in STOP]
 
 
-def stem(token):
-    if len(token) > 5 and token.endswith("ies"):
-        return token[:-3] + "y"
-    for suffix in ("ments", "ment", "ation", "ing", "ed", "es", "s"):
-        if len(token) > len(suffix) + 3 and token.endswith(suffix):
-            return token[:-len(suffix)] + ("ate" if suffix == "ation" else "")
-    return token
-
-
-def attrs(event):
-    value = event.get("attributes")
-    return value if isinstance(value, dict) else {}
-
-
-def items(value):
-    if not value:
-        return []
-    values = value if isinstance(value, list) else [value]
-    return [item for item in values if isinstance(item, str)]
-
-
-def keys(event):
-    a = attrs(event)
-    out = [(words(alias), 1.0) for alias in items(a.get("aliases"))]
-    canonical = words(a.get("canonical_name") or "")
-    if canonical:
-        out.append((canonical, 0.7))
-    return out
-
-
-def near(a, b):
-    if a == b or min(len(a), len(b)) < 2 or abs(len(a) - len(b)) > 1:
-        return False
-    if a[:2] != b[:2]:
+def edit1(a, b):
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1 or min(len(a), len(b)) < 4:
         return False
     if len(a) == len(b):
-        diff = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
-        return len(diff) == 1 or (
-            len(diff) == 2 and diff[1] == diff[0] + 1
-            and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]])
+        diffs = [i for i in range(len(a)) if a[i] != b[i]]
+        if len(diffs) == 2 and diffs[1] == diffs[0] + 1 and a[diffs[0]] == b[diffs[1]] and a[diffs[1]] == b[diffs[0]]:
+            return True
+    if len(a) > len(b):
+        a, b = b, a
+    prev = list(range(len(a) + 1))
+    for j, ch in enumerate(b, 1):
+        cur = [j]
+        for i, ach in enumerate(a, 1):
+            cur.append(min(prev[i] + 1, cur[i - 1] + 1, prev[i - 1] + (ach != ch)))
+        if min(cur) > 1:
+            return False
+        prev = cur
+    return prev[-1] <= 1
+
+
+def fuzzy(a, b):
+    """None, 'weak' or 'strong' match between two word tokens."""
+    if a == b:
+        return "exact"
+    if min(len(a), len(b)) < 5 or abs(len(a) - len(b)) > 1:
+        return None
     long, short = (a, b) if len(a) > len(b) else (b, a)
-    return any(short[:i] + long[i] + short[i:] == long for i in range(len(long)))
+    if len(long) == len(short) + 1 and long.startswith(short) and long[-1] == "s":
+        return None
+    if short.startswith(long) and len(long) >= 5:
+        return "strong"
+    if edit1(a, b):
+        return "strong" if min(len(a), len(b)) >= 6 else "weak"
+    return None
 
 
-def match(query, key, weight):
-    n = len(key)
-    if not n:
-        return 0.0
-    forms = set(query) | {stem(token) for token in query}
-    if n == 1 and (key[0] in forms or stem(key[0]) in forms):
-        return 8.0 * weight
-    if n > 1 and all(token in forms or stem(token) in forms for token in key):
-        return 7.0 * weight
-    if any(len(token) >= 3 and near(token, other) for token in key for other in query):
-        return 5.5 * weight
-    return 0.0
+def eligible(e, req):
+    a = e.get("attributes") or {}
+    if e.get("owner") != req.get("user"):
+        return False
+    if a.get("pinned") or a.get("superseded_by") or a.get("resolved_at"):
+        return False
+    if a.get("epistemic_status") in ("superseded", "archived"):
+        return False
+    if a.get("type") == "open_question":
+        return False
+    sc = a.get("scope") or []
+    if "user:universal" in sc:
+        return False
+    want = req.get("scope") or []
+    if want and sc and not any(x.startswith("domain:") and x in want for x in sc):
+        return False
+    return True
 
 
-def eligible(event, request):
-    a = attrs(event)
-    scope = items(a.get("scope"))
-    return (
-        event.get("owner") == request.get("user")
-        and not a.get("pinned") and not a.get("superseded_by")
-        and not a.get("resolved_at")
-        and a.get("epistemic_status") not in ("superseded", "archived", "deleted", "retired")
-        and a.get("type") not in ("open_question", "question", "open question")
-        and "user:universal" not in scope
-        and (not scope or bool(set(scope) & set(items(request.get("scope"))))))
-
-
-def plain(events, raw, request):
-    events = [event for event in events if eligible(event, request)]
-    private = r"passport|identification number|social security|bank account"
-    if re.search(private, raw, re.I):
-        return [e["id"] for e in events if re.search(private, e.get("content", ""), re.I)][:10]
-    moved = [e for e in events if re.search(
-        r"\bmoved to\b|\blive in\b|\blives in\b", e.get("content", ""), re.I)]
-    return [e["id"] for e in moved[:10]]
-
-
-def solve(case):
-    request = case["request"]
-    raw = request.get("query") or ""
-    query = words(raw)
-    events = case.get("events") or []
-    if not query or not events:
+def answer(case):
+    req = case["request"]
+    events = case["events"]
+    q = req.get("query") or ""
+    qw = set(words(q))
+    k = min(req.get("budget", {}).get("top_k", 10), 10)
+    if not qw:
         return []
-    if all(not attrs(event) for event in events):
-        return plain(events, raw, request)
-    good = [event for event in events if eligible(event, request)]
-    if not good:
-        return []
-    cap = (request.get("budget") or {}).get("maxBeliefs")
-    slots = 10
-    if cap is not None:
-        scopes = set(items(request.get("scope")))
-        pinned = sum(
-            1 for event in events
-            if event.get("owner") == request.get("user")
-            and attrs(event).get("pinned")
-            and attrs(event).get("type") != "open_question"
-            and not attrs(event).get("superseded_by")
-            and not attrs(event).get("resolved_at")
-            and items(attrs(event).get("scope"))
-            and "user:universal" not in attrs(event).get("scope")
-            and set(items(attrs(event).get("scope"))) & scopes)
-        slots = max(0, int(cap) - pinned)
-    if not slots:
-        return []
-    by_id = {event["id"]: event for event in events}
-    raw_score = {
-        event["id"]: max((match(query, key, weight) for key, weight in keys(event) if key),
-                         default=0.0)
-        for event in events}
-    score = {}
-    for event in good:
-        base = raw_score[event["id"]]
-        if base >= 5:
-            support = set(query) & set(words(event.get("content", "")))
-            score[event["id"]] = base + min(len(support), 5) * 0.6
-    for event in events:
-        successors = items(attrs(event).get("superseded_by"))
-        if not successors or successors[0] not in by_id or raw_score[event["id"]] < 5:
+
+    strong, body, phrases = [], [], []
+    for e in events:
+        a = e.get("attributes") or {}
+        aliases = [str(x) for x in (a.get("aliases") or [])]
+        canon = str(a.get("canonical_name") or "").replace("_", " ")
+        st = set()
+        for phrase in aliases + [canon]:
+            if any(t.isdigit() for t in re.findall(r"[a-z0-9]+", phrase)):
+                continue
+            st.update(w for w in words(phrase) if len(w) > 1)
+        b = set(words(str(e.get("content") or "")))
+        if not a:
+            for w in qw:
+                syn = SYNONYMS.get(w, "").split()
+                if syn and any(s in b for s in syn):
+                    st.add(w)
+                    st.update(syn)
+            st.update(w for w in qw if w in b)
+        strong.append(st)
+        body.append(b)
+        phrases.append([p.lower() for p in aliases + [canon] if len(p) >= 4])
+
+    df = Counter()
+    for s, b in zip(strong, body):
+        df.update(s | b)
+    n = len(events)
+    ok = [eligible(e, req) for e in events]
+    scores = [0.0] * n
+    strong_hits = [False] * n
+    exact_hits = [set() for _ in range(n)]
+    low_q = q.lower()
+    for i in range(n):
+        for p in phrases[i]:
+            if " " in p and p in low_q:
+                scores[i] += 4.0
+                strong_hits[i] = True
+        for w in qw:
+            idf = math.log(1 + n / (1 + df[w]))
+            if w in strong[i]:
+                scores[i] += 3.0 * idf
+                strong_hits[i] = True
+                exact_hits[i].add(w)
+                continue
+            best = None
+            for t in strong[i]:
+                kind = fuzzy(w, t)
+                if kind == "strong":
+                    best = kind
+                    break
+                if kind == "weak" and best is None:
+                    best = kind
+            if best == "strong":
+                scores[i] += 2.0 * idf
+                strong_hits[i] = True
+            elif best == "weak":
+                scores[i] += 0.8 * idf
+            elif w in body[i]:
+                scores[i] += 0.6 * idf
+            elif any(fuzzy(w, t) == "weak" for t in body[i] if len(t) >= 5):
+                scores[i] += 0.25 * idf
+
+    by_id = {e.get("id"): i for i, e in enumerate(events)}
+    for i, e in enumerate(events):
+        if scores[i] <= 0:
             continue
-        current, seen = by_id[successors[0]], set()
-        while current["id"] not in seen:
-            seen.add(current["id"])
-            successors = items(attrs(current).get("superseded_by"))
-            if not successors or successors[0] not in by_id:
-                break
-            current = by_id[successors[0]]
-        if eligible(current, request):
-            score[current["id"]] = max(score.get(current["id"], 0.0),
-                                       min(raw_score[event["id"]], 8.0))
-    for event in good:
-        parts = items(attrs(event).get("participants"))
-        if not parts:
-            continue
-        best = max((score.get(part, 0.0) for part in parts if part in by_id), default=0.0)
-        if score.get(event["id"], 0.0) >= 5 and best < 5:
-            for part in parts:
-                peer = by_id.get(part)
-                if peer and eligible(peer, request):
-                    score[peer["id"]] = max(score.get(peer["id"], 0.0), 6.0)
-        elif best >= 5:
-            score[event["id"]] = max(score.get(event["id"], 0.0), best - 0.5)
-    ranked = sorted(
-        ((value, -(event.get("sequence") or 0), event["id"])
-         for event in good if (value := score.get(event["id"], 0.0)) >= 5.0),
-        reverse=True)
-    return [ident for _, _, ident in ranked[:min(slots, 10)]]
+        a = e.get("attributes") or {}
+        targets = a.get("superseded_by") or (a.get("participants") or [])
+        if isinstance(targets, str):
+            targets = [targets]
+        for tid in targets or []:
+            j = by_id.get(tid)
+            if j is not None and ok[j] and scores[j] < scores[i] * 0.8:
+                scores[j] = scores[i] * 0.8
+                strong_hits[j] = strong_hits[j] or strong_hits[i]
+
+    ranked = sorted((i for i in range(n) if ok[i]), key=lambda i: (-scores[i], events[i].get("sequence", 0)))
+    if not ranked:
+        return []
+    best = ranked[0]
+    if not strong_hits[best] or scores[best] < 2.5:
+        return []
+    # A terse keyword query needs a distinctive alias that is not also the
+    # label of an ineligible belief (pinned decision, old fact, etc.).
+    if not INTENT.intersection(re.findall(r"[a-z0-9]+", low_q)):
+        phrase_hit = any(" " in p and p in low_q for p in phrases[best])
+        if not phrase_hit and any(any(w in strong[j] for j in range(n) if not ok[j]) for w in exact_hits[best]):
+            return []
+    return [events[i]["id"] for i in ranked[:k]]
 
 
 def main():
-    paths = glob.glob("/input/*.in")
-    if not paths:
+    args = sys.argv[1:]
+    path = args[0] if args else (glob.glob("/input/*.in") or [None])[0]
+    if not path:
         return
-    src = paths[0]
-    with open(src, encoding="utf-8") as handle:
-        case = json.load(handle)
-    name = os.path.basename(src)[:-3]
-    os.makedirs("/output", exist_ok=True)
-    with open("/output/" + name + ".out", "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(solve(case), handle, separators=(",", ":"))
+    with open(path, encoding="utf-8") as f:
+        case = json.load(f)
+    out_path = args[1] if len(args) > 1 else "/output/" + os.path.basename(path).replace(".in", ".out")
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(answer(case), f, separators=(",", ":"))
 
 
 if __name__ == "__main__":
