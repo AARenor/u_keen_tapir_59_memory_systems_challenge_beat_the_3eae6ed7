@@ -4,7 +4,7 @@
 
 # PMB evidence retrieval
 
-This is a self-contained Python retrieval program for the memeval PMB one-file-in, one-file-out format. It applies the published relevant-belief eligibility rule, guarded alias and fuzzy matching, supersession chains, relation expansion and the belief budget, and was written from the public rules and examples.
+This is a self-contained Python retrieval program for the memeval PMB one-file-in, one-file-out format. It combines the published evidence-eligibility rule with guarded alias, fuzzy and morphological matching, supersession chains, relation expansion and belief-budget handling, and was written from the public rules and examples.
 
 Run it here with: `python3 main.py` (the harness mounts one case at `/input/<id>.in` and reads `/output/<id>.out`).
 
