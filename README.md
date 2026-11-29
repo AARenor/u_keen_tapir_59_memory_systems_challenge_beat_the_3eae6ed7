@@ -4,7 +4,7 @@
 
 # PMB evidence retrieval
 
-This entry is a self-contained Python retrieval program for the memeval PMB one-file-in, one-file-out format. It filters events by the published relevant-beliefs eligibility rule, matches queries against canonical names and aliases with a small typo model, follows supersession chains, and returns an empty result when no eligible belief is supported by the query or the belief budget is exhausted by pinned facts. It was written from scratch from the public rules, the public examples and the public PrecisionMemBench fixtures.
+This is a self-contained Python retrieval program for the memeval PMB one-file-in, one-file-out format. It applies the published relevant-belief eligibility rule, guarded alias and fuzzy matching, supersession chains, relation expansion and the belief budget, and was written from the public rules and examples.
 
 Run it here with: `python3 main.py` (the harness mounts one case at `/input/<id>.in` and reads `/output/<id>.out`).
 
