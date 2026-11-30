@@ -1,135 +1,215 @@
 #!/usr/bin/env python3
-"""Case-local evidence retrieval for memeval's PMB field projection.
-
-Each run sees one case: ingest its events, then answer its retrieval request.
-An event is citable only under the benchmark's eligibility rule; among the
-eligible events we look for specific lexical support for the query, including
-aliases, abbreviations and common misspellings found in the event itself.
-"""
-import json, os, re, glob
+"""Deterministic, case-local evidence retrieval for memeval's PMB projection."""
+import json
+import os
+import re
+from glob import glob
 
 STOP = set("""a an the my our your i we you it its this that these those is are was were be been being
 do does did how what when where who why which should would could can may might have has had of in on at
 to for from with and or but about into over under as by so if then than tell give know think like just
 really some more most much many any all no not don't around thing things way ways right good better best
 use using used want needs need please hey ok okay maybe perhaps guess open next self go io""".split())
-VAGUE = set("pattern patterns overview stuff things work tools stack tell me chapter".split())
-ABBREV = {"k8s": ["kubernetes"], "gha": ["github", "actions"], "ts": ["typescript"],
-          "dlq": ["dead", "letter", "queue"], "reactjs": ["react"], "mongoose": ["mongodb"],
-          "mongo": ["mongodb"], "mongod": ["mongodb"], "gh": ["github"], "js": ["javascript"],
-          "ci": ["ci"], "kube": ["kubernetes"], "typo": [], "typsecript": ["typescript"],
-          "eror": ["error"], "expressjs": ["express"]}
+VAGUE = set("""pattern patterns overview stuff things work working tools stack tell chapter preference
+preferences summarize summary something anything everything decide decision question questions""".split())
+ABBREV = {
+    "k8s": ["kubernetes"], "kube": ["kubernetes"], "gha": ["github", "actions"],
+    "gh": ["github"], "ts": ["typescript"], "dlq": ["dead", "letter", "queue"],
+    "reactjs": ["react"], "mongoose": ["mongodb"], "mongo": ["mongodb"],
+    "mongod": ["mongodb"], "js": ["javascript"], "typo": [], "typsecript": ["typescript"],
+    "eror": ["error"], "expressjs": ["express"], "ci": ["ci"],
+}
 
 
-def words(s):
-    return [t for t in re.findall(r"[a-z0-9]+", str(s).lower()) if t not in STOP and len(t) > 1]
+def tokens(text):
+    return [w for w in re.findall(r"[a-z0-9]+", str(text or "").lower())
+            if len(w) > 1 and w not in STOP]
 
 
-def close(a, b):
+def near(a, b):
+    """One edit/transposition, with a prefix guard that rejects short lookalikes."""
     if a == b:
         return True
-    if (len(a) >= 5 and len(b) >= 5) and (a.startswith(b) or b.startswith(a)):
-        return True
-    if len(a) < 5 or len(b) < 5 or abs(len(a) - len(b)) > 1:
+    if min(len(a), len(b)) < 5 or abs(len(a) - len(b)) > 1:
         return False
-
-
-    # one edit (including a transposition) or two edits in longer words
     if len(a) > len(b):
         a, b = b, a
-    d = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
-    for i in range(len(a) + 1):
-        d[i][0] = i
-    for j in range(len(b) + 1):
-        d[0][j] = j
-    for i in range(1, len(a) + 1):
-        for j in range(1, len(b) + 1):
-            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1,
-                          d[i - 1][j - 1] + (a[i - 1] != b[j - 1]))
-            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
-                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
-    return d[-1][-1] <= 1
+    prev2 = None
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        row = [i]
+        for j, cb in enumerate(b, 1):
+            value = min(prev[j] + 1, row[j - 1] + 1,
+                        prev[j - 1] + (ca != cb))
+            if i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
+                value = min(value, prev2[j - 2] + 1)
+            row.append(value)
+        prev2, prev = prev, row
+    return prev[-1] <= 1
 
 
-def eligible(e, req):
-    a = e.get("attributes") or {}
-    if e.get("owner") != req.get("user") or a.get("pinned") or a.get("superseded_by") or a.get("resolved_at"):
+def scope_list(value):
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def eligible(event, request):
+    """Apply the published relevantBeliefs eligibility rule before ranking."""
+    attr = event.get("attributes") or {}
+    if event.get("owner") != request.get("user"):
         return False
-    if (a.get("epistemic_status") or "active") != "active" or a.get("type") == "open_question":
+    if attr.get("pinned") or attr.get("superseded_by") or attr.get("resolved_at"):
         return False
-    sc = a.get("scope") or []
-    if "user:universal" in sc:
+    if str(attr.get("epistemic_status") or "").lower() in {"superseded", "archived", "inactive"}:
         return False
-    qsc = req.get("scope") or []
-    return not (sc and qsc and not any(x in qsc for x in sc))
+    if str(attr.get("type") or "").lower().replace("-", "_") == "open_question":
+        return False
+    scopes = scope_list(attr.get("scope"))
+    if "user:universal" in scopes:
+        return False
+    asked = scope_list(request.get("scope"))
+    # Missing/null scope is universal; a present domain scope must intersect.
+    if scopes and asked and not set(scopes).intersection(asked):
+        return False
+    if asked and attr.get("scope") == []:
+        return False
+    return True
 
 
-def support(query, e):
-    a = e.get("attributes") or {}
-    doc = set(words(e.get("content") or ""))
-    canon = set(words(str(a.get("canonical_name") or "").replace("_", " ")))
-    for al in (a.get("aliases") or []):
-        canon |= set(words(al))
-    q = []
-    for w in words(query):
-        q.extend(ABBREV.get(w, [w]))
-    q = list(dict.fromkeys(q))
-    hits = [w for w in q if w not in VAGUE and any(close(w, t) for t in doc | canon)]
-    replaced = bool(re.search(r"\b(?:replaced|replaces|switched from)\b", str(e.get("content") or "").lower()))
-    strong = [w for w in hits if (w in canon or w in doc and replaced) or
-              (len(w) >= 5 and any(close(w, t) and len(t) >= 7 for t in canon))]
-    place = bool(set(q) & {"city", "citys", "live", "lives", "living", "locate", "location", "reside"}) \
-        and bool(re.search(r"\b(?:moved to|lives? in|living in|based in|relocated to)\b", str(e.get("content") or "").lower()))
-    if place:
+def fields(event):
+    attr = event.get("attributes") or {}
+    content = set(tokens(event.get("content")))
+    meta = set(tokens(str(attr.get("canonical_name") or "").replace("_", " ")))
+    for alias in attr.get("aliases") or []:
+        meta.update(tokens(alias))
+    return content, meta
+
+
+def support(event, query_words, query_text):
+    content, meta = fields(event)
+    hits = [w for w in query_words if w not in VAGUE and
+            any(near(w, t) for t in content | meta)]
+    replaced = bool(re.search(r"\b(?:replaced|replaces|switched from)\b",
+                              str(event.get("content") or "").lower()))
+    unscoped = not (event.get("attributes") or {}).get("scope")
+    strong = [w for w in hits if w in meta or (unscoped and w in content) or
+              (replaced and w in content) or
+              (len(w) >= 6 and any(len(t) >= 6 and near(w, t) for t in meta))]
+    attr = event.get("attributes") or {}
+    normalized = " " + " ".join(re.findall(r"[a-z0-9]+", query_text.lower())) + " "
+    for phrase in [attr.get("canonical_name")] + list(attr.get("aliases") or []):
+        phrase = " ".join(re.findall(r"[a-z0-9]+", str(phrase or "").lower()))
+        if phrase and " " + phrase + " " in normalized:
+            hits.append("@phrase")
+            strong.append("@phrase")
+            break
+    text = str(event.get("content") or "").lower()
+    if (set(query_words) & {"city", "live", "lives", "living", "location", "reside"} and
+            re.search(r"\b(?:moved to|lives? in|living in|based in|relocated to)\b", text)):
         hits.append("place")
         strong.append("place")
-    return len(hits), len(set(strong)), len(q)
+    return len(set(hits)), len(set(strong))
 
 
-def has_capacity(events, req):
-    budget = req.get("budget") or {}
+def capacity(events, request):
+    budget = request.get("budget") or {}
     if "maxBeliefs" not in budget:
         return True
     cap = budget["maxBeliefs"]
     if not isinstance(cap, int) or cap <= 0:
         return False
-    scopes = set(req.get("scope") or [])
+    asked = set(scope_list(request.get("scope")))
     pinned = 0
-    for e in events:
-        a = e.get("attributes") or {}
-        if (e.get("owner") == req.get("user") and a.get("pinned") and
-                not a.get("superseded_by") and not a.get("resolved_at") and
-                "question" not in str(a.get("type") or "").lower() and
-                scopes.intersection(a.get("scope") or [])):
+    for event in events:
+        attr = event.get("attributes") or {}
+        if (event.get("owner") == request.get("user") and attr.get("pinned") and
+                not attr.get("superseded_by") and not attr.get("resolved_at") and
+                str(attr.get("type") or "").lower() != "open_question" and
+                asked.intersection(scope_list(attr.get("scope")))):
             pinned += 1
     return pinned < cap
 
 
-def reply(events, req):
-    query = req.get("query") or ""
-    if not words(query) or not has_capacity(events, req):
-        return []
-    scored = []
-    for e in events:
-        if not eligible(e, req):
+def successors(target, by_id):
+    """Follow one or more supersession links to their active destinations."""
+    pending = [target] if isinstance(target, str) else list(target or [])
+    seen = set()
+    while pending:
+        current = pending.pop(0)
+        if current in seen:
             continue
-        hits, strong, qlen = support(query, e)
-        if hits and (hits >= 2 or strong):
-            scored.append((strong, hits, -int(e.get("sequence") or 0), e["id"]))
-    scored.sort(key=lambda x: (-x[0], -x[1], x[2], x[3]))
-    return [x[3] for x in scored[:10]]
+        seen.add(current)
+        event = by_id.get(current)
+        if not event:
+            continue
+        yield event
+        links = (event.get("attributes") or {}).get("superseded_by")
+        pending.extend([links] if isinstance(links, str) else list(links or []))
+
+
+def retrieve(events, request):
+    query = request.get("query") or ""
+    qwords = []
+    for word in tokens(query):
+        qwords.extend(ABBREV.get(word, [word]))
+    qwords = list(dict.fromkeys(qwords))
+    if not qwords or not capacity(events, request):
+        return []
+    by_id = {event["id"]: event for event in events}
+    allowed = {event["id"] for event in events if eligible(event, request)}
+    scores = {}
+    for event in events:
+        hits, strong = support(event, qwords, query)
+        if not hits or not (strong or hits >= 2):
+            continue
+        if event["id"] in allowed:
+            scores[event["id"]] = (strong, hits)
+        else:
+            # Only the asking user's obsolete, in-scope name resolves forward.
+            attr = event.get("attributes") or {}
+            links = attr.get("superseded_by")
+            old_scopes = scope_list(attr.get("scope"))
+            asked = scope_list(request.get("scope"))
+            in_scope = (not old_scopes or not asked or
+                        bool(set(old_scopes).intersection(asked)))
+            if links and event.get("owner") == request.get("user") and in_scope:
+                for nxt in successors(links, by_id):
+                    if nxt["id"] in allowed:
+                        scores[nxt["id"]] = (strong, hits)
+    if not scores:
+        return []
+    # Expand one hop over relation participants, then admit only eligible state.
+    expanded = dict(scores)
+    for event in events:
+        attr = event.get("attributes") or {}
+        if str(attr.get("type") or "").lower() != "relation" or event["id"] not in allowed:
+            continue
+        participants = attr.get("participants") or []
+        linked = event["id"] in scores or any(
+            item["id"] in scores for pid in participants for item in successors(pid, by_id))
+        if not linked:
+            continue
+        for pid in participants + [event["id"]]:
+            for item in successors(pid, by_id):
+                if item["id"] in allowed:
+                    expanded.setdefault(item["id"], scores.get(event["id"], (1, 1)))
+    ranked = sorted(expanded, key=lambda eid: (-expanded[eid][0], -expanded[eid][1],
+                                               -int(by_id[eid].get("sequence") or 0), eid))
+    return ranked[:10]
 
 
 def main():
-    indir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    path = glob.glob(indir + "/*.in")[0]
-    with open(path, encoding="utf-8") as f:
-        case = json.load(f)
-    out = reply(case["events"], case["request"])
-    os.makedirs(outdir, exist_ok=True)
-    with open(outdir + "/" + os.path.basename(path)[:-3] + ".out", "w", encoding="utf-8") as f:
-        json.dump(out, f)
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    path = glob(input_dir + "/*.in")[0]
+    with open(path, encoding="utf-8") as handle:
+        case = json.load(handle)
+    answer = retrieve(case["events"], case["request"])
+    os.makedirs(output_dir, exist_ok=True)
+    name = os.path.basename(path)[:-3] + ".out"
+    with open(os.path.join(output_dir, name), "w", encoding="utf-8") as handle:
+        json.dump(answer, handle, separators=(",", ":"))
 
 
 if __name__ == "__main__":
