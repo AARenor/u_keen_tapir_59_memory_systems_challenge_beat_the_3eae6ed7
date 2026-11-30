@@ -4,8 +4,8 @@
 
 # Metadata-guided evidence retrieval for memeval PMB
 
-This entry is a deterministic, eligibility-first retriever for one-file PMB cases: it enforces the published gold exclusions, resolves case-derived names and acronyms with guarded fuzzy matching, follows supersession and relation links, and abstains when no specific evidence supports the query. The Python 3.13 source was written with only the standard library and validated on all 77 public examples plus focused scope, type, chain, relation and cold-start checks.
+This entry is a deterministic, eligibility-first retriever for one-file PMB cases: it enforces the published gold exclusions, resolves case-derived names and acronyms with guarded fuzzy matching, follows supersession and relation links, and abstains when no specific evidence supports the query. The dependency-free Node.js source was written with only built-in modules and validated on all 77 public examples plus focused scope, type, chain, relation and cold-start checks.
 
-Run: `python3 main.py` (the grading sandbox mounts one case at `/input/<id>.in` and receives `/output/<id>.out`; locally the input/output directories can be overridden with `MAKEFUN_INPUT_DIR` and `MAKEFUN_OUTPUT_DIR`).
+Run: `node main.ts` (the grading sandbox mounts one case at `/input/<id>.in` and receives `/output/<id>.out`; locally the input/output directories can be overridden with `MAKEFUN_INPUT_DIR` and `MAKEFUN_OUTPUT_DIR`).
 
 Owner: AARenor. Bounty: https://make.fun/bounty/u-keen-tapir-59-memory-systems-challenge-beat-the-3eae6ed7
