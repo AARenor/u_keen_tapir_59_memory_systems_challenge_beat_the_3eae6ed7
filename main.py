@@ -56,10 +56,10 @@ def close(a, b):
         a, b = b, a
     if len(a) >= 7 and 0 < len(b) - len(a) <= 3 and b.startswith(a):
         return True
-    if len(a) < 4 or len(b) - len(a) > 2:
+    if len(a) < 4 or a[0] != b[0]:
         return False
     limit = 2 if len(a) >= 9 else 1
-    if len(a) == 4 and a[:2] != b[:2]:
+    if len(b) - len(a) > limit:
         return False
     if limit == 2 and a[:3] != b[:3]:
         return False
@@ -72,6 +72,8 @@ def close(a, b):
             if i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
                 cost = min(cost, prev2[j - 2] + 1)
             row.append(cost)
+        if min(row) > limit:
+            return False
         prev2, prev = prev, row
     return prev[-1] <= limit
 
