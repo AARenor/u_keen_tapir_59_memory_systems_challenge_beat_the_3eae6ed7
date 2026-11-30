@@ -11,7 +11,6 @@ empty result.
 import json
 import os
 import re
-from glob import glob
 
 STOP = frozenset("""a an the my our your i we you it its this that these those is are was were be been
 being do does did how what when where who why which should would could can may might have has had of
@@ -260,7 +259,8 @@ def retrieve(events, request):
 def main():
     input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    path = glob(os.path.join(input_dir, "*.in"))[0]
+    name = next(name for name in os.listdir(input_dir) if name.endswith(".in"))
+    path = os.path.join(input_dir, name)
     with open(path, encoding="utf-8") as handle:
         case = json.load(handle)
     answer = retrieve(case["events"], case["request"])
