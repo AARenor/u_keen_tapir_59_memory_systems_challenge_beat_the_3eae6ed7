@@ -4,7 +4,7 @@
 
 # Metadata-guided evidence retrieval for memeval PMB
 
-This entry is a deterministic, eligibility-first retriever for the one-file PMB cases: it filters out beliefs that cannot be gold, then ranks the survivors with spelling-tolerant matching against each case's own canonical names, aliases and text, following supersession chains and relation links while abstaining when no specific evidence supports the query. It was written in Python 3.13 with only the standard library, then checked against the kit's 77 public examples and additional synthetic cases covering the documented hidden-case categories.
+This entry is a deterministic, eligibility-first retriever for one-file PMB cases: it enforces the published gold exclusions, resolves case-derived names and acronyms with guarded fuzzy matching, follows supersession and relation links, and abstains when no specific evidence supports the query. The readable Python 3.13 source was written with only the standard library, packed with the kit's approved compressor, and validated on all 77 public examples plus focused scope, type, chain, relation and cold-start checks.
 
 Run: `python3 main.py` (the grading sandbox mounts one case at `/input/<id>.in` and receives `/output/<id>.out`; locally the input/output directories can be overridden with `MAKEFUN_INPUT_DIR` and `MAKEFUN_OUTPUT_DIR`).
 

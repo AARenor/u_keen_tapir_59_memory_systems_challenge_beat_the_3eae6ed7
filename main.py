@@ -1,264 +1,2 @@
-#!/usr/bin/env python3
-"""Case-local evidence retrieval for memeval's one-file PMB projection.
-
-The program applies memeval's published relevantBeliefs eligibility rule first,
-then scores each surviving belief with query terms matched against the text and
-the metadata that travels with the case (canonical names and aliases). Obsolete
-beliefs are followed forward along supersession links; relation beliefs can
-admit their eligible participants. A query without specific evidence yields an
-empty result.
-"""
-import json
-import os
-import re
-from glob import glob
-
-STOP = frozenset("""a an the my our your i we you it its this that these those is are was were be been
-being do does did how what when where who why which should would could can may might have has had of
-in on at to for from with and or but about into over under as by so if then than tell give know think
-like just really some more most much many any all no not don't around thing things way ways right good
-better best use using used want needs need please hey okay ok maybe perhaps guess open next self go io
-""".split())
-
-GENERIC = frozenset("""pattern patterns overview stuff work working tools stack chapter preference
-preferences summarize summary something anything everything decide decision question questions
-""".split())
-
-# Common technical shorthand, not a table of case answers: each entry is a
-# spelling variant a query may use even when the case's own aliases omit it.
-SHORTHAND = {
-    "k8s": ("kubernetes",), "kube": ("kubernetes",), "gha": ("github", "actions"),
-    "gh": ("github",), "ts": ("typescript",), "js": ("javascript",),
-    "dlq": ("dead", "letter", "queue"), "mongo": ("mongodb",),
-    "mongoose": ("mongodb",), "moongoose": ("mongodb",), "mongod": ("mongodb",),
-    "typsecript": ("typescript",), "typscript": ("typescript",),
-    "eror": ("error",), "reactjs": ("react",), "expressjs": ("express",),
-}
-
-CITY_CUE = re.compile(r"\b(?:moved to|lives? in|living in|based in|relocated to|settled in)\b")
-
-
-def words(text):
-    """Lowercase alphanumeric tokens with function words removed."""
-    return [w for w in re.findall(r"[a-z0-9]+", str(text or "").lower())
-            if len(w) > 1 and w not in STOP]
-
-
-def close(a, b):
-    """Spelling tolerance: one edit for ordinary words, two for long ones.
-
-    A shared prefix is required for two edits and for very short words, so
-    unrelated lookalikes such as k9s/kubernetes or mango/mongodb stay apart.
-    """
-    if a == b:
-        return True
-    if len(a) > len(b):
-        a, b = b, a
-    if len(a) < 4 or len(b) - len(a) > 2:
-        return False
-    limit = 2 if len(a) >= 9 else 1
-    if len(a) == 4 and a[:2] != b[:2]:
-        return False
-    if limit == 2 and a[:3] != b[:3]:
-        return False
-    prev2 = None
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        row = [i]
-        for j, cb in enumerate(b, 1):
-            cost = min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (ca != cb))
-            if i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
-                cost = min(cost, prev2[j - 2] + 1)
-            row.append(cost)
-        prev2, prev = prev, row
-    return prev[-1] <= limit
-
-
-def as_list(value):
-    if value is None:
-        return []
-    return [value] if isinstance(value, str) else list(value)
-
-
-def eligible(event, request):
-    """The published gold eligibility rule, evaluated inside this case."""
-    attr = event.get("attributes") or {}
-    if event.get("owner") != request.get("user"):
-        return False
-    if attr.get("pinned") or attr.get("superseded_by") or attr.get("resolved_at"):
-        return False
-    if str(attr.get("epistemic_status") or "").lower() in ("superseded", "archived", "inactive"):
-        return False
-    if str(attr.get("type") or "").lower().replace("-", "_") == "open_question":
-        return False
-    scopes = set(as_list(attr.get("scope")))
-    if "user:universal" in scopes:
-        return False
-    asked = set(as_list(request.get("scope")))
-    if asked:
-        if attr.get("scope") == []:
-            return False
-        if scopes and not scopes.intersection(asked):
-            return False
-    return True
-
-
-def vocabulary(event):
-    """Text terms, metadata terms and whole name/alias phrases of a belief."""
-    attr = event.get("attributes") or {}
-    content = frozenset(words(event.get("content")))
-    meta = set(words(str(attr.get("canonical_name") or "").replace("_", " ")))
-    phrases = []
-    for name in [attr.get("canonical_name")] + list(attr.get("aliases") or []):
-        parts = tuple(words(str(name or "").replace("_", " ")))
-        if parts:
-            meta.update(parts)
-            if len(parts) > 1:
-                phrases.append(parts)
-    return content, frozenset(meta), phrases
-
-
-def support(event, query_words, query_text):
-    """Return (distinct matched terms, distinct high-confidence terms)."""
-    content, meta, phrases = vocabulary(event)
-    attr = event.get("attributes") or {}
-    text = str(event.get("content") or "").lower()
-    unscoped = "scope" not in attr or not as_list(attr.get("scope"))
-    replaced = bool(re.search(r"\b(?:replaced|replaces|superseded by|switched from)\b", text))
-    hits = set()
-    strong = set()
-    for term in query_words:
-        if term in GENERIC:
-            continue
-        for candidate in content | meta:
-            if close(term, candidate):
-                hits.add(term)
-                if candidate in meta and (term == candidate or len(term) >= 6):
-                    strong.add(term)
-                elif unscoped and candidate in content:
-                    strong.add(term)
-                elif replaced and candidate in content:
-                    strong.add(term)
-                break
-    normalized = tuple(words(query_text))
-    for phrase in phrases:
-        if len(phrase) > len(normalized):
-            continue
-        if all(close(p, q) for p, q in zip(phrase, normalized)):
-            mark = "@" + " ".join(phrase)
-            hits.add(mark)
-            strong.add(mark)
-            break
-        for start in range(len(normalized) - len(phrase) + 1):
-            window = normalized[start:start + len(phrase)]
-            if all(close(p, q) for p, q in zip(phrase, window)):
-                mark = "@" + " ".join(phrase)
-                hits.add(mark)
-                strong.add(mark)
-                break
-    if (set(query_words) & {"city", "town", "live", "lives", "living", "location", "reside"} and
-            CITY_CUE.search(text)):
-        hits.add("@place")
-        strong.add("@place")
-    return len(hits), len(strong)
-
-
-def has_budget(events, request):
-    """maxBeliefs leaves no room for retrieved evidence when pinned facts fill it."""
-    budget = request.get("budget") or {}
-    if "maxBeliefs" not in budget:
-        return True
-    cap = budget["maxBeliefs"]
-    if not isinstance(cap, int) or cap <= 0:
-        return False
-    asked = set(as_list(request.get("scope")))
-    pinned = sum(1 for event in events
-                 if (event.get("owner") == request.get("user") and
-                     (event.get("attributes") or {}).get("pinned") and
-                     not (event.get("attributes") or {}).get("superseded_by") and
-                     not (event.get("attributes") or {}).get("resolved_at") and
-                     str((event.get("attributes") or {}).get("type") or "").lower() != "open_question" and
-                     asked.intersection(as_list((event.get("attributes") or {}).get("scope")))))
-    return pinned < cap
-
-
-def chain(start, by_id):
-    """Walk a supersession chain, including array-valued links, to active states."""
-    pending = list(start) if isinstance(start, (list, tuple)) else [start]
-    seen = set()
-    while pending:
-        eid = pending.pop(0)
-        if eid in seen or eid not in by_id:
-            continue
-        seen.add(eid)
-        event = by_id[eid]
-        yield event
-        links = (event.get("attributes") or {}).get("superseded_by")
-        pending.extend(links if isinstance(links, (list, tuple)) else [links])
-
-
-def retrieve(events, request):
-    query = request.get("query") or ""
-    terms = []
-    for word in words(query):
-        terms.extend(SHORTHAND.get(word, (word,)))
-    terms = list(dict.fromkeys(terms))
-    if not terms or not has_budget(events, request):
-        return []
-    by_id = {event["id"]: event for event in events}
-    allowed = {event["id"] for event in events if eligible(event, request)}
-    scores = {}
-    for event in events:
-        strong, hits = support(event, terms, query)
-        if not hits or not (strong or hits >= 2):
-            continue
-        if event["id"] in allowed:
-            scores[event["id"]] = (strong, hits)
-            continue
-        # An obsolete belief only forwards the query when it belongs to the
-        # asking user and lies in a requested domain.
-        attr = event.get("attributes") or {}
-        links = attr.get("superseded_by")
-        scopes = set(as_list(attr.get("scope")))
-        asked = set(as_list(request.get("scope")))
-        in_scope = not scopes or not asked or bool(scopes.intersection(asked))
-        if links and event.get("owner") == request.get("user") and in_scope:
-            for state in chain(links, by_id):
-                if state["id"] in allowed:
-                    scores[state["id"]] = (strong, hits)
-    if not scores:
-        return []
-    ranked = dict(scores)
-    # A relation belief can bring in the eligible beliefs it connects, and
-    # itself remains evidence when it is eligible.
-    for event in events:
-        attr = event.get("attributes") or {}
-        if str(attr.get("type") or "").lower() != "relation" or event["id"] not in allowed:
-            continue
-        participants = as_list(attr.get("participants"))
-        if event["id"] not in scores and not any(
-                state["id"] in scores for pid in participants for state in chain(pid, by_id)):
-            continue
-        for pid in participants + [event["id"]]:
-            for state in chain(pid, by_id):
-                if state["id"] in allowed:
-                    ranked.setdefault(state["id"], scores.get(event["id"], (1, 1)))
-    return sorted(ranked, key=lambda eid: (-ranked[eid][0], -ranked[eid][1],
-                                          -int(by_id[eid].get("sequence") or 0), eid))[:10]
-
-
-def main():
-    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    path = glob(os.path.join(input_dir, "*.in"))[0]
-    with open(path, encoding="utf-8") as handle:
-        case = json.load(handle)
-    answer = retrieve(case["events"], case["request"])
-    os.makedirs(output_dir, exist_ok=True)
-    target = os.path.join(output_dir, os.path.basename(path)[:-3] + ".out")
-    with open(target, "w", encoding="utf-8") as handle:
-        json.dump(answer, handle, separators=(",", ":"))
-
-
-if __name__ == "__main__":
-    main()
+#coding:l1
+import lzma;exec(lzma.decompress('\x000\0\0ã,\0\0\0\0\0\0\0ˆ„àšB¾Šw`ŠÓÕ	ñ |qè\r³êÚÁÔG·H…DW_£±}‡Ìü—/lš+¨]†÷4;´Š¶˜bKÀÌT³àXüİ3¦Àè2á7R›öÊÕ)ô\'5ñ‹Şiàÿ³–PÆµ¾¹V¦èkp§$ST,GfÄˆ6ÜJ¯¶l:WÜt2zVå×7H(µ!ôòÏ£yïèƒòİÍNÑ@—‡ÕíVÎĞl‘Ş½Iğœ0`CB=0áo2kõk9ŸÄ„bÌhßÖÀµ¢,GU¹l’ê×´äzUl4x3eTl¯~ŠÓG3q İ×Øô@³mŸJ„/y6Æğ5èø{~^xM¦¤K™JG&?~U» èx‡(Ú†b®bÃıu*Oy·>Ê/.¢…£šöœ›4´saq{$*~Ù¦<ßõ?ó­ ÈëÒÁ7‹W÷mÿÄq¦SX|/„ëd	ñk€…–hŸ¡p]OŞı\'~>ÕKî_˜ô¯B¬âaqˆ2aéö½¼×Z³´„(L\0Æ–ú¾ïİ“ùÆóOÈÇ~Ô¥ÑIÅ€À‹–rø{İ÷Ar€Æ³¸B½"|l4Üê–‚«ÁÙ	2‹NïÏ[ƒõDÚ]oìÂS1è¤yAN‘DLäT Á~g0íM\'@y¦-Ô˜c4œ´‚~\0Ÿ	¯Ã%§B\\¸"R7=Küú•å|wq0-</ƒmIş©Ş÷2.íõ4‹ÈĞ&¬“¸â91YM¨[ÃäÉg\0™üÜµgø‘/eh¦¹óç(_‹àÜâ×\nGÀ±rih‹)î)š×¦èWwb»·ªáa1xF÷‹[•ô³=Cõµú\0CçÔbã¤$ãXw‰9º=’?0°lÌBÊæ­«++5Ì‚…ºı2rüc;ñrúÌUóç€~\n¾¨hDÏ¶\náÔÊÅuÎ`lñü®òâ;™$úEœ©ãt_áäÆ¶OTTÎâG˜³n0ÇNÿaäfÈì%Öè”Kòv€­kÌJ±’%/…™ËÇ»M|Ä¯:Ó÷bëƒÑ)Bõ)3)A[ak’¨C»3}ú¤+ª?íXß¹h¤Geùå×ùN¼`Ê5‹§t‰¢PÉÃşœÂH\\Nolƒë]“ùêPà+ªû|;ÿ‰Âo&Î*ô›@Ûßq¦‰<ÄËB7©œdŸà¥ŒÒ\'Ğ¢Î(7. ¸Õc˜İ¹ÇJb`ƒ8Ã¸§ÒG4¾s¯`öÎüyK`ø Y5ÍÁÏ“>²ñôÇ]ÒLÌî\'[Í5Ãf¢é$àÃë%	>º­‚º‡Ušò/ú¢c§xi‚†?è7ÖÃ\0œÁ3Òhé(\rìJHsZ±Ã\n"è¬´S~SBiWp6dˆmâ/Fà„ß‡ÃÜáöZ\r®l©ôQÉoŸiı,&WV&a¬­qÆ¯¬z¦ô7Ø„ÏÅ¹É6”wÜ˜­oŸèndcO@bòùë>™n7iHÒç?\'ü°‚]Vï]iNWÉ#¨3³tíÉÊ†½áF\\ë·ˆVÉ6¦pZ5{Ü²3ƒ6Û¤Ğú[Ÿ¦e5Ö3õ‡	_D[D¦He°B,™>#9UCUÕ%r?@^HMø5;6)ç9•-<ƒDx9%GåV{—Ïz¾Bˆ×Ì^‡,vráYÆÜ‚^M_®*­E2ÓÃñli¶tfJ·eû¾–cŠh	 lš)t\'W‘1¨*§¢r…\\µ`6à¸AFoßóˆÚ ¡ôÍfüWXÒgâ¦§lL2Í’ç%ëô–>ø\'?ó÷^vµxôY ¯Ÿƒd®´Åq"ÿs’2‚{ìÈN]/B¶âæZÛñ!tø¬]fäÓ°YkfÕqJ¨¤¾xR=>ÒáYM³Æ±’©Ä“Ñu[şøeQ0 M\r~`=T:ğbÀ@¬>òf5°§¦8Ãb.§Òírğ3÷Qò26H.xßp#DÓÂİQÛ™ó·kîxf|\0e9”9÷ay\'œõ’·±‹lß§Êa¶*ã#~N«ÜÚññ¿‘È2KKøvEkñº‡‚ÙäìŒN‰ÄªPk\rs*ò>lVí§ålz¸Ùh£ªÒp¿`™<>\n¤FÖ0S˜Õ1¡ĞG×Ãö„FKH5(Šp*^—ºF&H¬HT“›w£4Ç°.Ég.Ì+?ªÆ…“îŒ‚ı9ü»›0}=56Y_ÿ¥\'á“ÒÚ°æ~o`yq:¨=²Şºä×ëº„Ì¶qƒK¸‚6ÎşD j†°`ØI@õE¬pI:w!"\\õ:)ÒŠj\nÀ9€1‹EÍóíô>®NX&‡œG¬"³dkïê	á£ı“øs¢g»	7‡\0°¶¬¾†aİÿ ^ÙœŸ‘~?´»µí]à¢ÍÂÜûlºÕø74W˜Âñ(gÁ[[kÏÏ+MzëËÇ†h‰¤ä¤e®Ï³¦ü*œ~˜¨ûl¯nZtÛÁzbšâü#«IÍÓ-K¦ñR²6Ğìé‰øÔì\n‡ëNÜõ©Dlu8Ô|R›j»}İô¥$˜<ü‚¼ÑËl.Ñ¦yÚëŒNƒ—‰T{ù„×«CQóRxí])=Ë±J¶UØ@_ºò!öw‘osÙEœ“ì*óy,Æº_µÕ±^ÿ` ÏÄkPÂòÃåÛ‘ßpãGã¬S•C(Ö°n(Ä!tá84Ç,\rÄïñSø¥¶©ÒA‚ƒ¢¨–X®âäp„`KÄëÃµmÔç`ªÓdÿömHªs³­9İ¿ :g:"‚©ÊÒF¿+v)á£ƒØ~Ğ’&•S?êŠxïÒeİVwÿD@5”V9x,ïÿÅs3õòz«îAn³\næ«X›‚‰‚ã)šå³©ø2¿ÄÿÿëŸYi)ø±´º¸òk‡’Üj><ÿ4G‡Ë7=¿m †ªSjÈûĞªò>÷—4}¸ŸÑu0ñ–ÇNÿ27/„º÷;¥°Lp×\'©<œr6ºøÙ×l­{‘éŞä•ßQbF–ï.õÉ’bú»W´¦•Ïäg@Ú)‹ÃğÕßá?mZF¤w6ë2€[9ª9rÓ÷}×µqîäÏ®Ä›ËƒİIHÑ¶§HzV´oËByöùôÅå<‰C]Å¶…xFÙYL}\r‡Kÿá2¾wcy¥–YÕ‰\'˜:$&}õÌÌ[ï ,…9ézoã Ø\r€¨"u!ë~cC©6avÀÏ,”‘Ò—Í*ï%×‚Œo­·pEu‚ìXPÈµ¤ûö`{- Z’V£"·æşMMÂÊ˜ñ7/ÄÚTÏÙ_¥I™\nfí¤›½¨H¯†}ã‘i†1µÇjŞ†\nÿømØä1Ï2)°tú¬Õ÷àÔº³væWJJËˆ€CGäxF_ *Óı,2ûš}Ì\x002’ „¶—²ôMŞ³ÒÈ^]n]aÀä&:3ä$šö»uÿu;7YşI+|‡7¼89Z4MÓğ·Û"ğù÷jT6Â§JàGã¯–³S—äçn¥ÙéÂV%Êº_—îÜQ:rO”\róÜÉÕpÌ	v8Ãğ^Aq˜ø÷´)#“\\¸n\\¼ß‘Îã@è+tóån¶ôıÈ=ËèŒ¹¶¼Vß\'ã?ãa“åƒ“àsœ_ğë/;9œJ\'%È|ÜTS4Aşkeˆd«Ï@Sé#\nzr&ê\nõô…3ÌƒŸ[qÙ›Pt€¤õÙš/Úg²µRB€I~!Ü†ØNTºuåš;ÄÈÍ±©ô˜dg­¹î’õQÓ¶±ğvÏ ãÂ1µâÃ6°?Gp<Ë3œ\r‡\'!—³&[¹™zjì·ÀD¸Ch4kqï0‡ÏMe_\rV¨Ä.7œÎ„wè=îñzÅ{~2-ˆÁÑ\\í{!¾ÙÁô-²:Ì6]LÏ$0å\\¶§l¯ßi\0U—İrÆ°{Xööç˜ÉGº¸999–³Òo/É:0-\rı¦w:³-ƒšçİ=NŒæÀ+áÒÁMÔ\x009 tıM•DøÎÃ›üôf4Ü³‘‡Ï	ÏÑØiV4?‰Ë†3nÌnDdC®ªÄ›dóåc®çÑĞpˆK¡dó¯Éô&ú®¥¢şsÙ¬‚âî,$>-ò#pqÓlŒän\0 Úb0şDñÅdG!„!ß\n,<¤s™ğæÖ^äkPaÏ‚¢‡S”ÓÉäv†Œeš@j—Ê=Ú`=aJ,t±hvR‡ECá?ÿÊSı“›¶Ø@öMÇ<®vŒÂ„zÙÒ6‰ã¡ IC,æÿÉàt2ÓĞPÎ"Ğ:6­+—‚gä€*n›[—j{øŞD¥ã… ñ?Ÿ\n®İdÇ»èê1‹sñ>+¤âä?	ÃXçÛE[«œ£G•å%·ÚuBndŠ¶ºô À«‡Ë™_7˜DÕš†³–Ä;@VÓĞ|T³ò‹[W‰Iš˜,Ş"zân¨ º!ë7ÎH>c¡ã>rÛtıÉÔ&\n\0…ªgı”‰£nYÌëØŠşY);X4ù»[õ?FOBçœ«A\\à:|K{«›í]Ùœæmí_!®ÿ£ÑJw$\0XïŠ›8nÑU\'ÛU¡g¡ÛßÀÑYOª¶¯@–ŞI¹ÍÓ5ª‡HÃ!¥;ïI8AÊëŞµ¤ëòºÜ˜Pû!—Wf°½Ägo†7ÆóAŸCñQÙÍ…=IlHòÄdµ×Ó!@Ìck…ÓV™iy:x¿‡ğIà>r“8ŞÌÈ˜B”Í&ªÆÖ¹·~ÿOÅ/Ù2Æ:õgaĞk–×Í£<»‘ª¢rS2‰0®H‚Ÿ4Ÿ!;{§N+aÓqk§ƒ @ËI—O¾A%|Wq\'®½‚­-ø·ÈÄÍñr?ı\r¼â)iîÕğÓDå4f½Çlg.'.encode('l1')))
